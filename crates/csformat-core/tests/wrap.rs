@@ -245,7 +245,10 @@ fn wrap_style_keys_are_resolved() {
     );
     assert_eq!(options.wrap.arguments, WrapStyle::ChopIfLong);
     assert_eq!(options.wrap.parameters, WrapStyle::ChopAlways);
-    assert_eq!(options.wrap.chained_binary_expressions, WrapStyle::ChopIfLong);
+    assert_eq!(
+        options.wrap.chained_binary_expressions,
+        WrapStyle::ChopIfLong
+    );
     assert_eq!(options.wrap.max_arguments_on_line, Some(2));
     assert!(options.warnings.is_empty(), "{:?}", options.warnings);
 }

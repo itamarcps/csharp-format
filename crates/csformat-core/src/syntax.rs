@@ -580,9 +580,11 @@ impl Syntax {
             }
             if depth > 0 && binary_chain_active {
                 if kind == "binary_expression"
-                    && node.child_by_field_name("operator").is_some_and(|operator| {
-                        source.get(operator.byte_range()) == source.get(token.start..token.end)
-                    })
+                    && node
+                        .child_by_field_name("operator")
+                        .is_some_and(|operator| {
+                            source.get(operator.byte_range()) == source.get(token.start..token.end)
+                        })
                 {
                     info.binary_chain = Some((node.start_byte(), node.end_byte()));
                 } else {

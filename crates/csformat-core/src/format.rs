@@ -653,12 +653,15 @@ impl Layout {
         }
 
         let mut multiline_binary = vec![false; n];
-        if options.wrap.enabled && options.wrap.chained_binary_expressions == WrapStyle::ChopIfLong {
+        if options.wrap.enabled && options.wrap.chained_binary_expressions == WrapStyle::ChopIfLong
+        {
             let line_breaks: Vec<usize> = source.match_indices('\n').map(|(i, _)| i).collect();
             for (i, token) in tokens.iter().enumerate() {
                 if let Some((start, end)) = token.ast.binary_chain {
                     let index = line_breaks.partition_point(|&position| position < start);
-                    multiline_binary[i] = line_breaks.get(index).is_some_and(|&position| position < end);
+                    multiline_binary[i] = line_breaks
+                        .get(index)
+                        .is_some_and(|&position| position < end);
                 }
             }
         }
@@ -1369,8 +1372,8 @@ impl<'a> Emitter<'a> {
             } else {
                 self.layout.multiline_binary[i - 1]
             };
-        let wrapped = newlines == 0 && i > 0 && !self.at_line_start
-            && (binary_wrap || self.should_wrap(i));
+        let wrapped =
+            newlines == 0 && i > 0 && !self.at_line_start && (binary_wrap || self.should_wrap(i));
         if wrapped {
             newlines = 1;
         }
@@ -2902,7 +2905,9 @@ impl<'a> Emitter<'a> {
             WrapStyle::WrapIfLong => false,
             WrapStyle::ChopAlways if spec.keeps_simple_inline => multiline || too_long,
             WrapStyle::ChopAlways => true,
-            WrapStyle::ChopIfLong => multiline || too_long || nested_multiline_call || multiline_lambda,
+            WrapStyle::ChopIfLong => {
+                multiline || too_long || nested_multiline_call || multiline_lambda
+            }
         };
         self.group_chop[open] = Some(chop);
         if let Some(max) = spec.max_on_line {
@@ -3691,8 +3696,8 @@ impl<'a> Emitter<'a> {
         // Statements that own a block, span several lines, or transfer control.
         // A bare block statement is not a "block statement" for ReSharper: it gets no
         // separating blank lines of its own.
-        let leading_comment = token.ast.stmt_start != StmtKind::None
-            && self.statement_comment_start(i).is_some();
+        let leading_comment =
+            token.ast.stmt_start != StmtKind::None && self.statement_comment_start(i).is_some();
         if !leading_comment {
             min = min.max(self.statement_before_blanks(i));
         }
@@ -3798,7 +3803,9 @@ impl<'a> Emitter<'a> {
             return None;
         }
         let start = self.declaration_comment_start(i)?;
-        (start..i).all(|j| j == start || self.tokens[j].gap.newlines == 1).then_some(start)
+        (start..i)
+            .all(|j| j == start || self.tokens[j].gap.newlines == 1)
+            .then_some(start)
     }
 
     /// Blank lines forced by `blank_lines_around_*` for a declaration of `kind`.
