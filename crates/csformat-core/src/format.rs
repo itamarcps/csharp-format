@@ -2388,6 +2388,9 @@ impl<'a> Emitter<'a> {
         if token.gap.newlines == 0 || token.kind == TokenKind::Directive {
             return None;
         }
+        if self.group_break(i) {
+            return None;
+        }
         if token.text(self.src) == "where" && !self.options.indent.type_constraints {
             // `indent_type_constraints = false` overrides the author's column.
             return None;

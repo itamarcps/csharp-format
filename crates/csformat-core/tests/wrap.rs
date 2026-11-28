@@ -611,6 +611,44 @@ fn multiline_nested_invocation_chops_outer_arguments() {
 }
 
 #[test]
+fn nested_invocation_reindents_existing_argument_lines() {
+    let mut options = options();
+    options.wrap.arguments = WrapStyle::ChopIfLong;
+    options.wrap.after_invocation_lpar = true;
+    options.wrap.before_invocation_rpar = true;
+    let source = "class C
+{
+    unsafe void M()
+    {
+        Check(context->Map(
+            (Resource*)buffer,
+            0,
+            &mapped
+        ), \"message\"
+        );
+    }
+}
+";
+    let expected = "class C
+{
+    unsafe void M()
+    {
+        Check(
+            context->Map(
+                (Resource*)buffer,
+                0,
+                &mapped
+            ),
+            \"message\"
+        );
+    }
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
 fn short_nested_invocation_does_not_chop_outer_arguments() {
     let mut options = options();
     options.wrap.arguments = WrapStyle::ChopIfLong;
