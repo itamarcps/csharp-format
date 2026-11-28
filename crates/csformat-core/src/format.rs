@@ -1841,6 +1841,16 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        if newlines > 0
+            && token.text(self.src) == "?"
+            && token.ast.operator == OperatorKind::Ternary
+            && self
+                .paren_stack
+                .last()
+                .is_some_and(|paren| self.stack.last().is_none_or(|frame| paren.seq > frame.seq))
+        {
+            return self.cur_line_column + self.wrap_columns();
+        }
         let mut indent = base;
         // Continuation lines of a binary chain, a call chain or a broken list may align
         // under the expression start (`align_multiline_*`, `outdent_*`).
@@ -2389,6 +2399,15 @@ impl<'a> Emitter<'a> {
             return None;
         }
         if self.group_break(i) {
+            return None;
+        }
+        if token.text(self.src) == "?"
+            && token.ast.operator == OperatorKind::Ternary
+            && self
+                .paren_stack
+                .last()
+                .is_some_and(|paren| self.stack.last().is_none_or(|frame| paren.seq > frame.seq))
+        {
             return None;
         }
         if token.text(self.src) == "where" && !self.options.indent.type_constraints {
