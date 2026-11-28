@@ -733,6 +733,9 @@ fn block_is_simple(source: &str, tokens: &[Token], open: usize, close: usize) ->
         if token.kind.is_comment() || token.kind == TokenKind::Directive {
             return false;
         }
+        if depth > 0 && token.gap.newlines > 0 {
+            return false;
+        }
         match token.text(source) {
             "{" => return false,
             ";" if depth == 0 => statements += 1,

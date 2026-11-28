@@ -307,6 +307,14 @@ fn simple_accessor_bodies_collapse_or_expand() {
 }
 
 #[test]
+fn accessor_with_multiline_invocation_stays_expanded() {
+    let source = "class C\n{\n    Point Center\n    {\n        get\n        {\n            return new Point(\n                X + (Width / 2),\n                Y + (Height / 2)\n            );\n        }\n    }\n}\n";
+    let malformed = "class C\n{\n    Point Center\n    {\n        get { return new Point(\n                X + (Width / 2),\n                Y + (Height / 2)\n            ); }\n    }\n}\n";
+    check(source, &[], source);
+    check(malformed, &[], source);
+}
+
+#[test]
 fn bodyless_accessor_holders_are_joined() {
     let source = "class C\n{\n    int P\n    {\n        get;\n    }\n}\n";
     check(source, &[], "class C\n{\n    int P { get; }\n}\n");
