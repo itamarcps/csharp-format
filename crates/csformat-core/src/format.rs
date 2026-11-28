@@ -129,6 +129,8 @@ struct Layout {
     generic_close: Vec<bool>,
     /// `true` for a token that may start a wrapped continuation line.
     wrap_candidate: Vec<bool>,
+    /// Binary operators in a chain whose source already spans lines.
+    multiline_binary: Vec<bool>,
     /// For every `(`/`[`/`{`, the matching closer (and the reverse for closers).
     match_close: Vec<usize>,
     /// Innermost enclosing `(`, `[` or `{` for every token (`usize::MAX` at top level).
@@ -650,6 +652,17 @@ impl Layout {
             }
         }
 
+        let mut multiline_binary = vec![false; n];
+        if options.wrap.enabled && options.wrap.chained_binary_expressions == WrapStyle::ChopIfLong {
+            let line_breaks: Vec<usize> = source.match_indices('\n').map(|(i, _)| i).collect();
+            for (i, token) in tokens.iter().enumerate() {
+                if let Some((start, end)) = token.ast.binary_chain {
+                    let index = line_breaks.partition_point(|&position| position < start);
+                    multiline_binary[i] = line_breaks.get(index).is_some_and(|&position| position < end);
+                }
+            }
+        }
+
         let mut layout = Self {
             brace_match,
             brace_inline,
@@ -659,6 +672,7 @@ impl Layout {
             generic_open,
             generic_close,
             wrap_candidate,
+            multiline_binary,
             match_close,
             enclosing_open,
             inside_generics,
@@ -1347,7 +1361,16 @@ impl<'a> Emitter<'a> {
         };
 
         let mut newlines = if i == 0 { 0 } else { self.newlines_before(i) };
-        let wrapped = newlines == 0 && i > 0 && !self.at_line_start && self.should_wrap(i);
+        let binary_wrap = i > 0
+            && self.options.wrap.enabled
+            && self.options.wrap.chained_binary_expressions == WrapStyle::ChopIfLong
+            && if self.options.wrap.before_binary_opsign {
+                self.layout.multiline_binary[i]
+            } else {
+                self.layout.multiline_binary[i - 1]
+            };
+        let wrapped = newlines == 0 && i > 0 && !self.at_line_start
+            && (binary_wrap || self.should_wrap(i));
         if wrapped {
             newlines = 1;
         }
@@ -2842,11 +2865,44 @@ impl<'a> Emitter<'a> {
             .wrap_limit()
             .is_some_and(|limit| self.line_len + width > limit)
             && has_separator;
+        // A multiline argument expands a multi-argument invocation. A simple lambda
+        // that the formatter can collapse does not require the list to expand.
+        let nested_multiline_call = spec.style == WrapStyle::ChopIfLong
+            && !multiline
+            && !too_long
+            && self.tokens[open].ast.paren == ParenKind::ArgumentList
+            && has_separator
+            && (open + 1..close).any(|j| {
+                if self.tokens[j].text(self.src) != "("
+                    || self.tokens[j].ast.paren != ParenKind::ArgumentList
+                {
+                    return false;
+                }
+                let mut parent = self.layout.enclosing_open[j];
+                while parent != open && parent != usize::MAX {
+                    if self.tokens[parent].text(self.src) == "{" {
+                        return false;
+                    }
+                    parent = self.layout.enclosing_open[parent];
+                }
+                let nested_close = self.layout.match_close[j];
+                nested_close != usize::MAX
+                    && nested_close < close
+                    && (j + 1..=nested_close).any(|k| self.tokens[k].gap.newlines > 0)
+            });
+        let multiline_lambda = spec.style == WrapStyle::ChopIfLong
+            && self.tokens[open].ast.paren == ParenKind::ArgumentList
+            && has_separator
+            && (open + 1..close).any(|j| {
+                self.tokens[j].ast.brace_owner == BraceOwner::Lambda
+                    && self.layout.enclosing_open[j] == open
+                    && !self.layout.brace_inline[j]
+            });
         let chop = match spec.style {
             WrapStyle::WrapIfLong => false,
             WrapStyle::ChopAlways if spec.keeps_simple_inline => multiline || too_long,
             WrapStyle::ChopAlways => true,
-            WrapStyle::ChopIfLong => multiline || too_long,
+            WrapStyle::ChopIfLong => multiline || too_long || nested_multiline_call || multiline_lambda,
         };
         self.group_chop[open] = Some(chop);
         if let Some(max) = spec.max_on_line {
@@ -3635,17 +3691,16 @@ impl<'a> Emitter<'a> {
         // Statements that own a block, span several lines, or transfer control.
         // A bare block statement is not a "block statement" for ReSharper: it gets no
         // separating blank lines of its own.
-        if token.ast.stmt_start != StmtKind::None && token.ast.stmt_start != StmtKind::Block {
-            let kind = token.ast.stmt_start;
-            if kind == StmtKind::Switch || token.ast.stmt_start_has_block {
-                min = min.max(blank_lines.before_block_statements as u32);
-            }
-            if token.ast.stmt_start_multiline || token.ast.stmt_start_has_block {
-                min = min.max(blank_lines.before_multiline_statements as u32);
-            }
-            if token.ast.stmt_start_control != 0 && self.separate_before(i) {
-                min = min.max(blank_lines.before_control_transfer_statements as u32);
-            }
+        let leading_comment = token.ast.stmt_start != StmtKind::None
+            && self.statement_comment_start(i).is_some();
+        if !leading_comment {
+            min = min.max(self.statement_before_blanks(i));
+        }
+        if token.kind.is_comment()
+            && let Some(next) = self.next_code(i)
+            && self.statement_comment_start(next) == Some(i)
+        {
+            min = min.max(self.statement_before_blanks(next));
         }
         // A comment that closes a block (nothing but `}` follows) is not the start of a
         // statement, so the separation rules for statements do not apply to it.
@@ -3713,6 +3768,37 @@ impl<'a> Emitter<'a> {
         }
 
         min
+    }
+
+    fn statement_before_blanks(&self, i: usize) -> u32 {
+        let token = &self.tokens[i];
+        let kind = token.ast.stmt_start;
+        if matches!(kind, StmtKind::None | StmtKind::Block) {
+            return 0;
+        }
+        let blank_lines = &self.options.blank_lines;
+        let mut min = 0;
+        if kind == StmtKind::Switch || token.ast.stmt_start_has_block {
+            min = min.max(blank_lines.before_block_statements as u32);
+        }
+        if token.ast.stmt_start_multiline || token.ast.stmt_start_has_block {
+            min = min.max(blank_lines.before_multiline_statements as u32);
+        }
+        if token.ast.stmt_parent == StmtKind::None
+            && token.ast.stmt_start_control != 0
+            && self.separate_before(i)
+        {
+            min = min.max(blank_lines.before_control_transfer_statements as u32);
+        }
+        min
+    }
+
+    fn statement_comment_start(&self, i: usize) -> Option<usize> {
+        if self.tokens[i].ast.stmt_start == StmtKind::None || self.tokens[i].gap.newlines != 1 {
+            return None;
+        }
+        let start = self.declaration_comment_start(i)?;
+        (start..i).all(|j| j == start || self.tokens[j].gap.newlines == 1).then_some(start)
     }
 
     /// Blank lines forced by `blank_lines_around_*` for a declaration of `kind`.

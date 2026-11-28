@@ -236,8 +236,16 @@ fn wrap_style_keys_are_resolved() {
         Path::new(".editorconfig"),
         &mut applied,
     );
+    apply_key(
+        &mut options,
+        "resharper_csharp_wrap_chained_binary_expressions",
+        "chop_if_long",
+        Path::new(".editorconfig"),
+        &mut applied,
+    );
     assert_eq!(options.wrap.arguments, WrapStyle::ChopIfLong);
     assert_eq!(options.wrap.parameters, WrapStyle::ChopAlways);
+    assert_eq!(options.wrap.chained_binary_expressions, WrapStyle::ChopIfLong);
     assert_eq!(options.wrap.max_arguments_on_line, Some(2));
     assert!(options.warnings.is_empty(), "{:?}", options.warnings);
 }
@@ -556,6 +564,160 @@ fn a_lambda_body_break_does_not_chop_the_argument_list() {
 }
 ";
     assert_eq!(format(source, &options), expected);
+}
+
+#[test]
+fn multiline_nested_invocation_chops_outer_arguments() {
+    let mut options = options();
+    options.wrap.max_length = Some(130);
+    options.wrap.arguments = WrapStyle::ChopIfLong;
+    options.wrap.after_invocation_lpar = true;
+    options.wrap.before_invocation_rpar = true;
+    let source = "class C
+{
+    void M()
+    {
+        Array.Sort(indices, start, count, Comparer<int>.Create((a, b) =>
+            {
+                return a.CompareTo(b);
+            }
+        )
+        );
+    }
+}
+";
+    let expected = "class C
+{
+    void M()
+    {
+        Array.Sort(
+            indices,
+            start,
+            count,
+            Comparer<int>.Create((a, b) =>
+                {
+                    return a.CompareTo(b);
+                }
+            )
+        );
+    }
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
+fn short_nested_invocation_does_not_chop_outer_arguments() {
+    let mut options = options();
+    options.wrap.arguments = WrapStyle::ChopIfLong;
+    options.wrap.after_invocation_lpar = true;
+    options.wrap.before_invocation_rpar = true;
+    let source = "class C
+{
+    void M()
+    {
+        Array.Sort(indices, Comparer<int>.Create((a, b) => a.CompareTo(b)));
+    }
+}
+";
+    assert_eq!(format(source, &options), source);
+}
+
+#[test]
+fn long_binary_chain_chops_at_every_operator() {
+    let mut options = options();
+    options.wrap.max_length = Some(60);
+    options.wrap.chained_binary_expressions = WrapStyle::ChopIfLong;
+    options.wrap.before_binary_opsign = true;
+    let source = "class C
+{
+    bool Test() => firstValue && secondValue && thirdValue && fourthValue && fifthValue;
+}
+";
+    let expected = "class C
+{
+    bool Test() => firstValue
+                   && secondValue
+                   && thirdValue
+                   && fourthValue
+                   && fifthValue;
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
+fn multiline_binary_chain_chops_at_every_operator() {
+    let mut options = options();
+    options.wrap.chained_binary_expressions = WrapStyle::ChopIfLong;
+    options.wrap.before_binary_opsign = true;
+    let source = "class C
+{
+    bool M(int a, int b, int c, int d) => a > b && b < c
+        && c < d;
+}
+";
+    let expected = "class C
+{
+    bool M(int a, int b, int c, int d) => a > b
+                                          && b < c
+                                          && c < d;
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
+fn short_binary_chain_stays_inline() {
+    let mut options = options();
+    options.wrap.chained_binary_expressions = WrapStyle::ChopIfLong;
+    let source = "class C
+{
+    bool M(bool a, bool b, bool c) => a && b && c;
+}
+";
+    assert_eq!(format(source, &options), source);
+}
+
+#[test]
+fn multiline_lambda_chops_outer_arguments() {
+    let mut options = options();
+    options.wrap.arguments = WrapStyle::ChopIfLong;
+    options.wrap.after_invocation_lpar = true;
+    options.wrap.before_invocation_rpar = true;
+    let source = "class C
+{
+    void M()
+    {
+        Other(1, 2, () =>
+        {
+            Work();
+            Work();
+        });
+    }
+}
+";
+    let expected = "class C
+{
+    void M()
+    {
+        Other(
+            1,
+            2,
+            () =>
+            {
+                Work();
+                Work();
+            }
+        );
+    }
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
 }
 
 // With a single argument there is no comma to chop at, so a long call is left long

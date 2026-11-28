@@ -548,7 +548,7 @@ pub struct WrapOptions {
     /// `resharper_csharp_wrap_before_primary_constructor_declaration_rpar`.
     pub before_primary_constructor_declaration_rpar: bool,
     /// `resharper_csharp_wrap_chained_binary_expressions`.
-    pub chained_binary_expressions: bool,
+    pub chained_binary_expressions: WrapStyle,
     /// `resharper_csharp_wrap_chained_binary_patterns`.
     pub chained_binary_patterns: bool,
     /// `resharper_csharp_wrap_chained_method_calls`.
@@ -613,7 +613,7 @@ impl Default for WrapOptions {
             before_declaration_rpar: false,
             after_primary_constructor_declaration_lpar: true,
             before_primary_constructor_declaration_rpar: false,
-            chained_binary_expressions: false,
+            chained_binary_expressions: WrapStyle::WrapIfLong,
             chained_binary_patterns: false,
             chained_method_calls: true,
             after_dot_in_method_calls: false,
@@ -2872,13 +2872,18 @@ pub fn apply_key(
             applied,
             &mut options.warnings,
         ),
-        "resharper_wrap_chained_binary_expressions" => set_bool(
+        "resharper_wrap_chained_binary_expressions" => set_enum(
             &mut options.wrap.chained_binary_expressions,
             value_trim,
             &key,
             path,
             applied,
             &mut options.warnings,
+            |value| match value {
+                "wrap_if_long" => Some(WrapStyle::WrapIfLong),
+                "chop_if_long" => Some(WrapStyle::ChopIfLong),
+                _ => None,
+            },
         ),
         "resharper_wrap_chained_binary_patterns" => set_bool(
             &mut options.wrap.chained_binary_patterns,

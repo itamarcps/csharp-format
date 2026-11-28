@@ -133,6 +133,8 @@ pub struct AstInfo {
     pub comma: CommaKind,
     pub semicolon: SemicolonKind,
     pub operator: OperatorKind,
+    /// Byte range of the enclosing chain of identical binary operators.
+    pub binary_chain: Option<(usize, usize)>,
     /// The token is the first token of a member/local-function declaration.
     pub member_start: bool,
     /// The token is the declared name of a type declaration (`class Foo`, `delegate void F`).
@@ -566,6 +568,7 @@ impl Syntax {
         let mut stmt_end_has_block = false;
         let mut stmt_end_control = 0u8;
         let mut stmt_end_control_level = 0u8;
+        let mut binary_chain_active = token.kind == TokenKind::Punct;
         loop {
             let node = cursor.node();
             let kind = node.kind();
@@ -574,6 +577,17 @@ impl Syntax {
                 parent_start = node.start_byte();
             } else if depth == 2 {
                 grandparent_kind = kind;
+            }
+            if depth > 0 && binary_chain_active {
+                if kind == "binary_expression"
+                    && node.child_by_field_name("operator").is_some_and(|operator| {
+                        source.get(operator.byte_range()) == source.get(token.start..token.end)
+                    })
+                {
+                    info.binary_chain = Some((node.start_byte(), node.end_byte()));
+                } else {
+                    binary_chain_active = false;
+                }
             }
             if kind == "ERROR" || node.is_missing() {
                 info.in_error = true;

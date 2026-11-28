@@ -162,6 +162,29 @@ fn a_leading_comment_belongs_to_the_member_below_it() {
 }
 
 #[test]
+fn guard_and_leading_comments_stay_together() {
+    let keys = &[
+        "blank_lines_before_block_statements = 1",
+        "blank_lines_before_control_transfer_statements = 1",
+        "keep_existing_embedded_arrangement = false",
+        "place_simple_embedded_statement_on_same_line = never",
+    ];
+    let source = "class C\n{\n    void M(bool x)\n    {\n        // guard\n        if (x) return;\n        Work();\n        // comment\n        if (x)\n        {\n            Work();\n        }\n    }\n}\n";
+    let expected = "class C\n{\n    void M(bool x)\n    {\n        // guard\n        if (x)\n            return;\n        Work();\n\n        // comment\n        if (x)\n        {\n            Work();\n        }\n    }\n}\n";
+    check(source, keys, expected);
+    check(expected, keys, expected);
+}
+
+#[test]
+fn comment_run_stays_with_block_statement() {
+    let source = "class C\n{\n    void M(bool x)\n    {\n        Work();\n        // first\n        // second\n        if (x)\n        {\n            Work();\n        }\n    }\n}\n";
+    let expected = "class C\n{\n    void M(bool x)\n    {\n        Work();\n\n        // first\n        // second\n        if (x)\n        {\n            Work();\n        }\n    }\n}\n";
+    let keys = &["blank_lines_before_block_statements = 1"];
+    check(source, keys, expected);
+    check(expected, keys, expected);
+}
+
+#[test]
 fn a_bare_block_statement_gets_no_blank_after_its_brace() {
     let source = "class A\n{\n    void M()\n    {\n        if (a > 0)\n        {\n            a = 1;\n        }\n        int z;\n    }\n}\n";
     let expected = "class A\n{\n    void M()\n    {\n        if (a > 0)\n        {\n            a = 1;\n        }\n\n        int z;\n    }\n}\n";
