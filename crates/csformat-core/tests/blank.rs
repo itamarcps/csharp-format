@@ -176,6 +176,19 @@ fn guard_and_leading_comments_stay_together() {
 }
 
 #[test]
+fn embedded_continue_has_no_separating_blank() {
+    let keys = &[
+        "blank_lines_before_control_transfer_statements = 1",
+        "keep_existing_embedded_arrangement = false",
+        "place_simple_embedded_statement_on_same_line = never",
+    ];
+    let source = "class C\n{\n    void M()\n    {\n        while (true)\n        {\n            if (skip) continue;\n            Work();\n        }\n    }\n}\n";
+    let expected = "class C\n{\n    void M()\n    {\n        while (true)\n        {\n            if (skip)\n                continue;\n            Work();\n        }\n    }\n}\n";
+    check(source, keys, expected);
+    check(expected, keys, expected);
+}
+
+#[test]
 fn comment_run_stays_with_block_statement() {
     let source = "class C\n{\n    void M(bool x)\n    {\n        Work();\n        // first\n        // second\n        if (x)\n        {\n            Work();\n        }\n    }\n}\n";
     let expected = "class C\n{\n    void M(bool x)\n    {\n        Work();\n\n        // first\n        // second\n        if (x)\n        {\n            Work();\n        }\n    }\n}\n";

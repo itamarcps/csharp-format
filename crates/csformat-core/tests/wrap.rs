@@ -47,6 +47,38 @@ fn chop_if_long_puts_each_argument_on_its_own_line() {
 }
 
 #[test]
+fn closing_parenthesis_on_own_line_chops_multiple_arguments() {
+    let mut options = options();
+    options.wrap.arguments = WrapStyle::ChopIfLong;
+    options.wrap.after_invocation_lpar = true;
+    options.wrap.before_invocation_rpar = true;
+    let source = "class C
+{
+    void M()
+    {
+        Select(state, IsArchive(selected) || items.Any(item => item.Id == selected)
+            ? selected : \"\"
+        );
+    }
+}
+";
+    let expected = "class C
+{
+    void M()
+    {
+        Select(
+            state,
+            IsArchive(selected) || items.Any(item => item.Id == selected)
+                ? selected : \"\"
+        );
+    }
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
 fn chop_always_chops_even_short_calls() {
     let mut options = options();
     options.wrap.arguments = WrapStyle::ChopAlways;
@@ -649,6 +681,87 @@ fn nested_invocation_reindents_existing_argument_lines() {
 }
 
 #[test]
+fn multiline_call_in_single_tuple_argument_reindents() {
+    let mut options = options();
+    options.wrap.arguments = WrapStyle::ChopIfLong;
+    options.wrap.after_invocation_lpar = true;
+    options.wrap.before_invocation_rpar = true;
+    let source = "class C
+{
+    void M()
+    {
+        surfaces.Add((height, new Polygon(
+            vertices,
+            color
+        ))
+        );
+    }
+}
+";
+    let expected = "class C
+{
+    void M()
+    {
+        surfaces.Add(
+            (height, new Polygon(
+                vertices,
+                color
+            ))
+        );
+    }
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
+fn collection_argument_reindents_elements_and_closer() {
+    let mut options = options();
+    options.wrap.arguments = WrapStyle::ChopIfLong;
+    options.wrap.after_invocation_lpar = true;
+    options.wrap.before_invocation_rpar = true;
+    let source = "class C
+{
+    void M()
+    {
+        if (solo)
+        {
+            Work();
+        }
+        else
+            racers.AddRange(
+                [
+                new Racer(1),
+                new Racer(2)
+            ]
+            );
+    }
+}
+";
+    let expected = "class C
+{
+    void M()
+    {
+        if (solo)
+        {
+            Work();
+        }
+        else
+            racers.AddRange(
+                [
+                    new Racer(1),
+                    new Racer(2)
+                ]
+            );
+    }
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
 fn short_nested_invocation_does_not_chop_outer_arguments() {
     let mut options = options();
     options.wrap.arguments = WrapStyle::ChopIfLong;
@@ -663,6 +776,38 @@ fn short_nested_invocation_does_not_chop_outer_arguments() {
 }
 ";
     assert_eq!(format(source, &options), source);
+}
+
+#[test]
+fn multiline_constructor_in_fluent_lambda_indents_its_arguments() {
+    let mut options = options();
+    options.wrap.arguments = WrapStyle::ChopIfLong;
+    options.wrap.after_invocation_lpar = true;
+    options.wrap.before_invocation_rpar = true;
+    let source = "class C
+{
+    object M() => items
+        .Select(item => new StageOption(
+            item.Name,
+            item.Author
+        )
+        )
+        .ToArray();
+}
+";
+    let expected = "class C
+{
+    object M() => items
+        .Select(item => new StageOption(
+                item.Name,
+                item.Author
+            )
+        )
+        .ToArray();
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
 }
 
 #[test]
@@ -705,6 +850,40 @@ fn multiline_binary_chain_chops_at_every_operator() {
     bool M(int a, int b, int c, int d) => a > b
                                           && b < c
                                           && c < d;
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
+fn leading_binary_operator_stays_with_operand() {
+    let mut options = options();
+    options.wrap.chained_binary_expressions = WrapStyle::ChopIfLong;
+    options.wrap.before_binary_opsign = true;
+    let source = "class C
+{
+    void M()
+    {
+        if (maxX < centerX - half
+            || minX > centerX + half
+            ||
+            maxY < centerY - half
+            || minY > centerY + half)
+            continue;
+    }
+}
+";
+    let expected = "class C
+{
+    void M()
+    {
+        if (maxX < centerX - half
+            || minX > centerX + half
+            || maxY < centerY - half
+            || minY > centerY + half)
+            continue;
+    }
 }
 ";
     assert_eq!(format(source, &options), expected);

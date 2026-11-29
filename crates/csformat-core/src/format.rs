@@ -1533,9 +1533,25 @@ impl<'a> Emitter<'a> {
         }
 
         if matches!(text, "(" | "[") {
+            let parent = self.layout.enclosing_open[i];
+            let lambda_body_call = token.ast.paren == ParenKind::ArgumentList
+                && parent != usize::MAX
+                && self.tokens[parent].ast.paren == ParenKind::ArgumentList
+                && self
+                    .paren_stack
+                    .last()
+                    .is_some_and(|frame| frame.indent == self.cur_line_column)
+                && (parent + 1..i).any(|j| {
+                    self.layout.enclosing_open[j] == parent && self.tokens[j].text(self.src) == "=>"
+                });
             self.seq += 1;
             self.paren_stack.push(ParenFrame {
-                indent: self.cur_line_column,
+                indent: self.cur_line_column
+                    + if lambda_body_call {
+                        self.wrap_columns()
+                    } else {
+                        0
+                    },
                 content_column: i32::try_from(self.line_len).unwrap_or(i32::MAX),
                 kind: token.ast.paren,
                 seq: self.seq,
@@ -2401,6 +2417,11 @@ impl<'a> Emitter<'a> {
         if self.group_break(i) {
             return None;
         }
+        let open = self.layout.enclosing_open[i];
+        if open != usize::MAX && self.tokens[open].ast.bracket == BracketKind::CollectionExpression
+        {
+            return None;
+        }
         if token.text(self.src) == "?"
             && token.ast.operator == OperatorKind::Ternary
             && self
@@ -2850,6 +2871,11 @@ impl<'a> Emitter<'a> {
         if close == usize::MAX {
             return;
         }
+        let has_separator = (open + 1..close).any(|j| {
+            self.tokens[j].text(self.src) == ","
+                && self.layout.enclosing_open[j] == open
+                && !self.layout.inside_generics[j]
+        });
         // A break of the group's *own* elements (a comma or the closing delimiter on its own
         // line, not a break inside a nested construct) means the author already chopped it.
         // The list is chopped when a break sits at one of *its own* separator positions: right
@@ -2860,7 +2886,8 @@ impl<'a> Emitter<'a> {
             if self.tokens[j].gap.newlines == 0 || self.layout.enclosing_open[j] != open {
                 continue;
             }
-            let boundary = j == open + 1
+            let boundary = (j == close && has_separator)
+                || j == open + 1
                 || self.prev_code(j).is_some_and(|prev| {
                     prev == open
                         || (self.tokens[prev].text(self.src) == ","
@@ -2884,22 +2911,21 @@ impl<'a> Emitter<'a> {
             .sum();
         // With a single element there is no comma to chop at, so wrapping inside the
         // delimiters would only move one argument: ReSharper leaves such a line long.
-        let has_separator = (open + 1..close).any(|j| {
-            self.tokens[j].text(self.src) == ","
-                && self.layout.enclosing_open[j] == open
-                && !self.layout.inside_generics[j]
-        });
         let too_long = self
             .wrap_limit()
             .is_some_and(|limit| self.line_len + width > limit)
             && has_separator;
-        // A multiline argument expands a multi-argument invocation. A simple lambda
-        // that the formatter can collapse does not require the list to expand.
+        // A multiline nested call expands a multi-argument invocation, or a single
+        // tuple argument containing that call.
+        let tuple_argument = self.next_code(open).is_some_and(|first| {
+            self.tokens[first].ast.paren == ParenKind::Tuple
+                && self.layout.match_close[first] < close
+        });
         let nested_multiline_call = spec.style == WrapStyle::ChopIfLong
             && !multiline
             && !too_long
             && self.tokens[open].ast.paren == ParenKind::ArgumentList
-            && has_separator
+            && (has_separator || tuple_argument)
             && (open + 1..close).any(|j| {
                 if self.tokens[j].text(self.src) != "("
                     || self.tokens[j].ast.paren != ParenKind::ArgumentList
@@ -3966,6 +3992,16 @@ impl<'a> Emitter<'a> {
         let gap = token.gap.newlines;
         let in_inline = self.layout.inside_inline[i];
         let cap = self.blank_cap_at(i);
+
+        if self.options.wrap.before_binary_opsign
+            && gap > 0
+            && prev.ast.binary_chain.is_some()
+            && prev.gap.newlines > 0
+            && !token.is_trivia()
+            && token.kind != TokenKind::Directive
+        {
+            return 0;
+        }
 
         // Constructs re-flowed by `keep_existing_*_arrangement = false` lose their breaks.
         if self.layout.collapsed[i] {
