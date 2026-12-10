@@ -1,22 +1,19 @@
 //! Layout engine: turns the token stream into formatted source.
 //!
-//! The engine never rewrites token text. It only decides, for every token, whether it
-//! starts a new line, how far it is indented, and whether a space precedes it. That makes
-//! the transformation trivially lossless: the sequence of tokens (and therefore all
-//! comments, directives and literals) is preserved exactly.
+//! The engine emits the original C# tokens with new spacing, line breaks and indentation.
+//! Interpolated strings contain nested token streams. Raw string margins can shift
+//! together with their closing delimiter while preserving the literal value.
 
 use crate::config::{
     AlignIndentStyle, BraceCategory, EndOfLine, FormatOptions, IndentUnit, SameLinePlacement,
     SpecialIndent, WrapStyle,
 };
-use crate::lexer::{Token, TokenKind, lex};
+use crate::lexer::{Token, TokenKind, interpolations, lex};
 use crate::syntax::{
     AngleKind, AttributePlacement, BraceKind, BraceOwner, BracketKind, ColonKind, CommaKind,
-    DeclKind, OperatorKind, ParenKind, SemicolonKind, StmtKind, Syntax, flags, should_separate,
+    DeclKind, OperatorKind, ParenKind, QueryToken, SemicolonKind, StmtKind, Syntax, flags,
+    interpolation_fragment, should_separate,
 };
-
-/// Placeholder for a line break inserted by the emitter.
-const SEPARATOR: char = '\u{1}';
 
 /// Result of formatting one document.
 #[derive(Clone, Debug, Default)]
@@ -32,7 +29,7 @@ pub struct FormatResult {
 /// When the input already contains parse errors, tree-sitter's error recovery can make a
 /// single pass non-canonical (the reformatted text parses differently). In that case we
 /// reformat until the output is a fixed point so the idempotency guarantee holds; if it
-/// never stabilises we leave the source untouched.
+/// never stabilises or its lexer or parser error count grows, we keep the original source.
 #[must_use]
 pub fn format_source(source: &str, options: &FormatOptions) -> FormatResult {
     let result = format_once(source, options);
@@ -48,12 +45,12 @@ pub fn format_source(source: &str, options: &FormatOptions) -> FormatResult {
     let mut output = result.output;
     let mut stable = false;
     for _ in 0..3 {
-        let next = format_once(&output, options).output;
-        if next == output {
-            stable = true;
+        let next = format_once(&output, options);
+        if next.output == output {
+            stable = next.parse_errors <= parse_errors && next.lex_errors <= lex_errors;
             break;
         }
-        output = next;
+        output = next.output;
     }
 
     if !stable {
@@ -77,6 +74,7 @@ pub fn format_source(source: &str, options: &FormatOptions) -> FormatResult {
 fn format_once(source: &str, options: &FormatOptions) -> FormatResult {
     let mut lexed = lex(source);
     let syntax = Syntax::parse(source);
+    syntax.split_type_delimiters(source, &mut lexed.tokens);
     syntax.annotate(source, &mut lexed.tokens);
 
     let lex_errors = lexed.errors.len();
@@ -96,10 +94,10 @@ fn format_once(source: &str, options: &FormatOptions) -> FormatResult {
     }
 
     let layout = Layout::new(source, &lexed.tokens, options);
-    let mut emitter = Emitter::new(source, &lexed.tokens, options, &layout);
+    let mut emitter = Emitter::new(source, &lexed.tokens, options, &layout, &syntax);
     emitter.run();
 
-    let output = finish_output(emitter.out, source, lexed.has_bom, options);
+    let output = finish_output(emitter.out, emitter.eol, lexed.has_bom, options);
     FormatResult {
         changed: output != source,
         output,
@@ -450,7 +448,8 @@ impl Layout {
                 let opens = matches!(
                     ast.angle,
                     AngleKind::GenericOpen | AngleKind::TypeParameterOpen
-                ) || fallback;
+                ) || ast.operator == OperatorKind::FunctionPointer
+                    || fallback;
                 if opens {
                     generic_open[i] = true;
                     depth += 1;
@@ -544,12 +543,12 @@ impl Layout {
             let before_langle = options.wrap.before_type_parameter_langle
                 && ct == "<"
                 && token.ast.angle == AngleKind::TypeParameterOpen;
-            let before_linq = options.wrap.before_linq_expression
-                && matches!(
-                    ct,
-                    "from" | "where" | "select" | "orderby" | "group" | "join" | "let"
-                );
-            wrap_candidate[i] = after_comma
+            let query_clause = matches!(
+                token.ast.query_token,
+                QueryToken::Clause(_) | QueryToken::Into(_)
+            ) && options.query_wrap_style() == WrapStyle::WrapIfLong;
+            wrap_candidate[i] = query_clause
+                || after_comma
                 || before_operator
                 || after_operator
                 || after_assignment
@@ -563,8 +562,7 @@ impl Layout {
                 || before_constraint
                 || after_constraint_colon
                 || before_ctor_paren
-                || before_langle
-                || before_linq;
+                || before_langle;
         }
 
         let mut enclosing_open = vec![usize::MAX; n];
@@ -983,10 +981,14 @@ fn generic_close_ahead(source: &str, tokens: &[Token], i: usize) -> bool {
 /// Formatting state while emitting one document.
 struct Emitter<'a> {
     src: &'a str,
+    syntax: &'a Syntax,
+    /// Layout of the physical line on which an embedded interpolation starts.
+    interpolation: Option<InterpolationLine>,
     tokens: &'a [Token],
     options: &'a FormatOptions,
     layout: &'a Layout,
     out: String,
+    eol: &'static str,
     stack: Vec<Frame>,
     /// Line indents of the open `(`/`[` delimiters, newest last.
     paren_stack: Vec<ParenFrame>,
@@ -997,6 +999,10 @@ struct Emitter<'a> {
     /// Indent column of every statement that started a line, keyed by its start byte, so a
     /// nested (brace-less) statement can indent relative to its parent statement.
     stmt_indent: std::collections::HashMap<usize, i32>,
+    /// Layout of each query, keyed by the byte offset of its first `from`.
+    queries: std::collections::HashMap<usize, QueryLayout>,
+    /// Breaks before the value or a top-level fluent call in a long let clause.
+    let_breaks: std::collections::HashMap<usize, i32>,
     /// Column where an aligned expression starts, for alignment of its continuation
     /// lines; keyed by the expression's start byte (see `Layout::expr_owner`).
     expr_align: std::collections::HashMap<usize, i32>,
@@ -1010,6 +1016,8 @@ struct Emitter<'a> {
     pending_base: Option<usize>,
     /// Visual column of the current line's indentation.
     cur_line_column: i32,
+    /// Spaces used to align a query beyond the structural indentation.
+    query_alignment: i32,
     /// Indent of the line that opened the most recently closed `(`/`]`.
     last_closed_paren_indent: Option<i32>,
     /// The current line started at a preserved (source-aligned) continuation column.
@@ -1039,6 +1047,14 @@ struct Emitter<'a> {
     decl_chop: Vec<Option<bool>>,
     /// Extra spaces to insert before a token for tabular alignment (`int_align_*`).
     align_pad: Vec<i32>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct QueryLayout {
+    clause_indent: i32,
+    operand_indent: i32,
+    alignment: i32,
+    chop: bool,
 }
 
 /// Kinds of tabular alignment slot.
@@ -1092,18 +1108,39 @@ struct GroupSpec {
     keeps_simple_inline: bool,
 }
 
+#[derive(Clone, Copy)]
+struct InterpolationLine {
+    indent: i32,
+    alignment: i32,
+    expression_column: i32,
+}
+
+fn visual_width(text: &str, tab: usize) -> usize {
+    text.chars().fold(0, |col, ch| {
+        col + if ch == '\t' {
+            tab - col % tab
+        } else {
+            ch.len_utf16()
+        }
+    })
+}
+
 impl<'a> Emitter<'a> {
     fn new(
         src: &'a str,
         tokens: &'a [Token],
         options: &'a FormatOptions,
         layout: &'a Layout,
+        syntax: &'a Syntax,
     ) -> Self {
         Self {
             src,
+            syntax,
+            interpolation: None,
             tokens,
             options,
             layout,
+            eol: output_eol(src, options),
             out: String::with_capacity(src.len() + src.len() / 8),
             stack: Vec::new(),
             paren_stack: Vec::new(),
@@ -1111,12 +1148,15 @@ impl<'a> Emitter<'a> {
             line_len: 0,
             cur_line_indent: 0,
             stmt_indent: std::collections::HashMap::new(),
+            queries: std::collections::HashMap::new(),
+            let_breaks: std::collections::HashMap::new(),
             expr_align: std::collections::HashMap::new(),
             expr_indent: std::collections::HashMap::new(),
             pending_align: None,
             base_align: std::collections::HashMap::new(),
             pending_base: None,
             cur_line_column: 0,
+            query_alignment: 0,
             last_closed_paren_indent: None,
             preserved_line: false,
             last_code_indent: 0,
@@ -1366,7 +1406,23 @@ impl<'a> Emitter<'a> {
             None
         };
 
+        if let QueryToken::LetValue { owner, end } = token.ast.query_token {
+            self.wrap_let_value(i, owner, end);
+        }
         let mut newlines = if i == 0 { 0 } else { self.newlines_before(i) };
+        if let QueryToken::From { end, multiline } = token.ast.query_token {
+            let (chop, break_before) = self.query_placement(i, end, multiline);
+            self.queries.insert(
+                token.start,
+                QueryLayout {
+                    chop,
+                    ..QueryLayout::default()
+                },
+            );
+            if i > 0 && break_before {
+                newlines = newlines.max(1);
+            }
+        }
         let binary_wrap = i > 0
             && self.options.wrap.enabled
             && self.options.wrap.chained_binary_expressions == WrapStyle::ChopIfLong
@@ -1409,7 +1465,7 @@ impl<'a> Emitter<'a> {
         if i > 0 {
             if newlines > 0 {
                 for _ in 0..newlines {
-                    self.out.push(SEPARATOR);
+                    self.out.push_str(self.eol);
                 }
                 self.at_line_start = true;
             } else if !self.at_line_start {
@@ -1426,13 +1482,33 @@ impl<'a> Emitter<'a> {
             }
         }
 
-        if newlines > 0 || i == 0 {
+        if newlines > 0 || (i == 0 && self.interpolation.is_none()) {
             let code_column = if let Some(column) = preserved {
                 self.write_indent_columns(column);
                 self.preserved_line = true;
                 column
             } else {
-                self.write_indent(indent);
+                let alignment = match token.ast.query_token {
+                    QueryToken::Clause(start)
+                    | QueryToken::Into(start)
+                    | QueryToken::Operand(start)
+                    | QueryToken::LetValue { owner: start, .. }
+                    | QueryToken::Direction(start) => {
+                        self.queries.get(&start).map_or(0, |q| q.alignment)
+                    }
+                    _ => 0,
+                };
+                let alignment = self.interpolation.map_or(alignment, |line| {
+                    if self.aligned_continuation(i, line.indent, self.indent_unit_columns())
+                        == Some(indent)
+                        && indent == line.expression_column
+                    {
+                        alignment.max(line.alignment + indent - line.indent)
+                    } else {
+                        alignment.max(line.alignment)
+                    }
+                });
+                self.write_indent(indent, alignment);
                 self.preserved_line = false;
                 indent
             };
@@ -1451,6 +1527,33 @@ impl<'a> Emitter<'a> {
                     self.stmt_indent.insert(token.start, code_column);
                 }
             }
+        }
+
+        match token.ast.query_token {
+            QueryToken::From { .. } => {
+                let step = self.wrap_columns();
+                if let Some(query) = self.queries.get_mut(&token.start) {
+                    query.clause_indent = if self.options.align.linq_query {
+                        i32::try_from(self.line_len).unwrap_or(i32::MAX)
+                    } else if newlines > 0 {
+                        self.cur_line_column
+                    } else {
+                        self.cur_line_column + step
+                    };
+                    if self.options.align.linq_query {
+                        query.alignment =
+                            query.clause_indent - self.cur_line_column + self.query_alignment;
+                    }
+                    query.operand_indent = query.clause_indent + step;
+                }
+            }
+            QueryToken::Clause(start) | QueryToken::Into(start) => {
+                let step = self.wrap_columns();
+                if let Some(query) = self.queries.get_mut(&start) {
+                    query.operand_indent = self.cur_line_column + step;
+                }
+            }
+            _ => {}
         }
 
         if let Some(owner) = pending_align {
@@ -1476,14 +1579,20 @@ impl<'a> Emitter<'a> {
             self.pending_align = Some(owner);
         }
 
-        let raw = token.text(self.src);
-        let reindented;
-        let text = if token.kind == TokenKind::String && raw.contains('\n') {
-            reindented = self.reindent_raw_string(raw);
-            reindented.as_str()
+        let reindented = if token.kind == TokenKind::String && text.contains(['\n', '\r']) {
+            self.reindent_raw_string(text)
         } else {
-            raw
+            None
         };
+        let literal = reindented.as_deref().unwrap_or(text);
+        let interpolated = if token.kind == TokenKind::String
+            && (text.starts_with('$') || text.starts_with("@$"))
+        {
+            self.format_interpolations(token, literal)
+        } else {
+            None
+        };
+        let text = interpolated.as_deref().unwrap_or(literal);
         self.out.push_str(text);
         self.update_position(text);
         self.at_line_start = false;
@@ -1559,82 +1668,142 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Keep literal chunks, escaped braces and format specifiers verbatim. Each
+    /// expression is emitted using its syntax in the original document and its
+    /// position in the formatted string (which can have a different raw margin).
+    fn format_interpolations(&self, token: &Token, literal: &str) -> Option<String> {
+        let original = token.text(self.src);
+        let holes = interpolations(original)?;
+        if holes.is_empty() {
+            return None;
+        }
+        let shifted = if original == literal {
+            None
+        } else {
+            Some(interpolations(literal)?)
+        };
+        let positions = shifted.as_deref().unwrap_or(&holes);
+        if positions.len() != holes.len() {
+            return None;
+        }
+        let mut out = self
+            .out
+            .rsplit(['\r', '\n'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let prefix = out.len();
+        let mut last = 0;
+        for (hole, position) in holes.iter().zip(positions) {
+            out.push_str(literal.get(last..position.code.start)?);
+            let range = (token.start + hole.code.start)..(token.start + hole.code.end);
+            if !self.emit_interpolation(&mut out, range.clone()) {
+                out.push_str(&self.src[range]);
+            }
+            last = position.code.end;
+        }
+        out.push_str(literal.get(last..)?);
+        let result = out.split_off(prefix);
+        (result != literal && crate::verify::token_text_matches(original, &result, false))
+            .then_some(result)
+    }
+
+    fn emit_interpolation(&self, out: &mut String, range: std::ops::Range<usize>) -> bool {
+        if self.syntax.interpolation_is_valid(range.start, range.end) {
+            return self.emit_interpolation_code(out, self.src, self.syntax, range);
+        }
+        // The grammar can classify a raw interpolation next to a literal brace
+        // as string content. Parse its expression in an ordinary interpolation.
+        let (fragment, range) = interpolation_fragment(&self.src[range]);
+        let syntax = Syntax::parse(&fragment);
+        !syntax.has_errors()
+            && syntax.interpolation_is_valid(range.start, range.end)
+            && self.emit_interpolation_code(out, &fragment, &syntax, range)
+    }
+
+    fn emit_interpolation_code(
+        &self,
+        out: &mut String,
+        source: &str,
+        syntax: &Syntax,
+        range: std::ops::Range<usize>,
+    ) -> bool {
+        let mut code = syntax.lex_range(source, range.clone());
+        if code.tokens.is_empty() || !code.errors.is_empty() {
+            return false;
+        }
+        syntax.annotate(source, &mut code.tokens);
+        let first = &code.tokens[0];
+        let last = &code.tokens[code.tokens.len() - 1];
+        let trailing = &source[last.end..range.end];
+        let line = out.rsplit(['\r', '\n']).next().unwrap_or_default();
+        let prefix = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+        let tab = self.options.tab_width.max(1);
+        let mut indent = visual_width(prefix, tab) as i32;
+        let alignment = if self.options.indent_unit() == IndentUnit::Tabs {
+            (prefix.len() - prefix.trim_end_matches(' ').len()) as i32
+        } else {
+            0
+        };
+        let start_column = visual_width(line, tab) as i32;
+        let layout = Layout::new(source, &code.tokens, self.options);
+        let mut inner = Emitter::new(source, &code.tokens, self.options, &layout, syntax);
+        inner.out = std::mem::take(out);
+        let closing_indent = indent;
+        let column = if first.gap.newlines > 0 {
+            inner.out.push_str(self.eol);
+            indent += self.wrap_columns();
+            inner.write_indent(indent, alignment);
+            indent
+        } else {
+            start_column
+        };
+        inner.interpolation = Some(InterpolationLine {
+            indent,
+            alignment,
+            expression_column: column,
+        });
+        inner.line_len = column as usize;
+        inner.cur_line_column = indent;
+        inner.last_code_column = indent;
+        inner.last_code_indent = indent;
+        inner.query_alignment = alignment;
+        inner.at_line_start = false;
+        inner.run();
+        if trailing.contains(['\r', '\n']) {
+            inner.out.push_str(self.eol);
+            inner.write_indent(closing_indent, alignment);
+        }
+        *out = inner.out;
+        true
+    }
+
     /// Re-indent a multi-line raw string so its content aligns with the opening quotes.
     ///
     /// The closing delimiter defines how much indentation is stripped from the value, so
     /// shifting every line by the same amount preserves the string exactly.
-    fn reindent_raw_string(&self, text: &str) -> String {
-        if self.options.indent.raw_literal_string == AlignIndentStyle::DoNotChange {
-            return text.to_string();
+    fn reindent_raw_string(&self, text: &str) -> Option<String> {
+        let literal = text.trim_start_matches('$');
+        if !literal.starts_with("\"\"\"") {
+            return None;
         }
-        let mut prefix = 0;
-        let bytes = text.as_bytes();
-        while prefix < bytes.len() && bytes[prefix] == b'$' {
-            prefix += 1;
-        }
-        if !text[prefix..].starts_with("\"\"\"") {
-            return text.to_string();
-        }
-        let Some(last_break) = text.rfind('\n') else {
-            return text.to_string();
+        let indent = match self.options.indent.raw_literal_string {
+            AlignIndentStyle::DoNotChange => return None,
+            AlignIndentStyle::Indent => self.indent_columns(
+                (self.last_code_indent + self.indent_unit_columns()).max(0) as usize,
+            ),
+            AlignIndentStyle::Align => {
+                let base = (self.cur_line_column - self.query_alignment).max(0) as usize;
+                // ReSharper counts UTF-16 code units and expands tabs at tab stops.
+                // The current physical line can start inside a preceding literal.
+                let line = self.out.rsplit(['\r', '\n']).next().unwrap_or_default();
+                let tab = self.options.tab_width.max(1);
+                let column = visual_width(line, tab);
+                let target = column + (text.len() - literal.len());
+                self.indent_columns(base.min(target)) + &" ".repeat(target.saturating_sub(base))
+            }
         };
-        let (head, tail) = text.split_at(last_break + 1);
-        let closing = tail.trim_start_matches([' ', '\t']);
-        if !closing.starts_with("\"\"\"") || !closing.bytes().all(|b| b == b'"') {
-            return text.to_string();
-        }
-        let old_indent = tail.chars().count() - closing.chars().count();
-        // `align` puts the content under the opening quotes; `indent` puts it one level
-        // past the statement.
-        let target = match self.options.indent.raw_literal_string {
-            AlignIndentStyle::Indent => {
-                usize::try_from(self.last_code_indent + self.indent_unit_columns()).unwrap_or(0)
-            }
-            _ => self.line_len + prefix,
-        };
-        let pad = self.indent_columns(target);
-
-        let mut out = String::with_capacity(text.len() + 16);
-        let body = head.strip_suffix('\n').unwrap_or(head);
-        for (line_index, line) in body.split('\n').enumerate() {
-            if line_index > 0 {
-                out.push('\n');
-            }
-            if line_index == 0 {
-                out.push_str(line);
-                continue;
-            }
-            // The `\r` of a CRLF terminator belongs to the end of this line; emit it after
-            // the content so internal line endings stay exactly as authored.
-            let (line, terminator) = match line.strip_suffix('\r') {
-                Some(content) => (content, "\r"),
-                None => (line, ""),
-            };
-            let mut removed = 0;
-            let mut rest = line;
-            while removed < old_indent {
-                match rest.as_bytes().first() {
-                    Some(b' ') => {
-                        rest = &rest[1..];
-                        removed += 1;
-                    }
-                    Some(b'\t') => {
-                        rest = &rest[1..];
-                        removed += self.options.tab_width.max(1);
-                    }
-                    _ => break,
-                }
-            }
-            if !rest.is_empty() {
-                out.push_str(&pad);
-                out.push_str(rest);
-            }
-            out.push_str(terminator);
-        }
-        out.push('\n');
-        out.push_str(&pad);
-        out.push_str(closing);
-        out
+        crate::raw_string::with_indent(text, &indent)
     }
 
     /// Spaces/tabs representing a visual column, honouring the configured indent unit.
@@ -1650,10 +1819,13 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn write_indent(&mut self, columns: i32) {
+    fn write_indent(&mut self, columns: i32, alignment: i32) {
+        self.query_alignment = alignment.clamp(0, columns.max(0));
         let columns = columns.max(0) as usize;
-        let pad = self.indent_columns(columns);
+        let pad = self.indent_columns(columns - self.query_alignment as usize);
         self.out.push_str(&pad);
+        self.out
+            .extend(std::iter::repeat_n(' ', self.query_alignment as usize));
         self.line_len = columns;
         let unit = self.indent_unit_columns().max(1) as usize;
         self.cur_line_indent = i32::try_from(columns / unit).unwrap_or(i32::MAX);
@@ -1832,7 +2004,7 @@ impl<'a> Emitter<'a> {
             .stack
             .last()
             .map(|frame| frame.case_indent.unwrap_or(frame.content_indent))
-            .unwrap_or(0);
+            .unwrap_or_else(|| self.interpolation.map_or(0, |line| line.indent));
 
         if self.is_case_label(i) {
             return self
@@ -1866,6 +2038,27 @@ impl<'a> Emitter<'a> {
                 .is_some_and(|paren| self.stack.last().is_none_or(|frame| paren.seq > frame.seq))
         {
             return self.cur_line_column + self.wrap_columns();
+        }
+        if newlines > 0 {
+            if token.ast.in_query
+                && let Some(&indent) = self.let_breaks.get(&i)
+            {
+                return indent;
+            }
+            match token.ast.query_token {
+                QueryToken::Clause(start) | QueryToken::Into(start) => {
+                    if let Some(query) = self.queries.get(&start) {
+                        return query.clause_indent;
+                    }
+                }
+                QueryToken::Operand(start) | QueryToken::LetValue { owner: start, .. } => {
+                    if let Some(query) = self.queries.get(&start) {
+                        return query.operand_indent;
+                    }
+                }
+                QueryToken::Direction(_) => return self.cur_line_column + self.wrap_columns(),
+                _ => {}
+            }
         }
         let mut indent = base;
         // Continuation lines of a binary chain, a call chain or a broken list may align
@@ -2084,7 +2277,9 @@ impl<'a> Emitter<'a> {
         let text = token.text(self.src);
         let options = &self.options.align;
         let owner = self.expression_owner(i);
-        let expr = owner.and_then(|owner| self.expr_align.get(&owner).copied());
+        let expr = owner
+            .and_then(|owner| self.expr_align.get(&owner).copied())
+            .or_else(|| self.interpolation.map(|line| line.expression_column));
         let stmt = owner
             .and_then(|owner| {
                 self.stmt_indent
@@ -2189,6 +2384,119 @@ impl<'a> Emitter<'a> {
                 .unwrap_or(1)
                 .max(1);
         total
+    }
+
+    /// Decide once, at the first `from`, whether this query needs clause breaks
+    /// or fits intact on a continuation line.
+    fn query_placement(&self, i: usize, end_byte: usize, multiline: bool) -> (bool, bool) {
+        let style = self.options.query_wrap_style();
+        let end = self.tokens.partition_point(|token| token.start < end_byte);
+        let keep_break = multiline
+            && (self.options.keep.user_linebreaks
+                || self.tokens[i..end]
+                    .iter()
+                    .any(|t| matches!(t.kind, TokenKind::LineComment | TokenKind::Directive)));
+        let mut chop =
+            style == WrapStyle::ChopAlways || (keep_break && style == WrapStyle::ChopIfLong);
+        let mut move_whole = false;
+        if !chop && let Some(limit) = self.wrap_limit() {
+            let width = self.span_width(i, end)
+                + usize::from(
+                    self.tokens
+                        .get(end)
+                        .is_some_and(|t| t.text(self.src) == ";"),
+                );
+            if self.line_len + usize::from(i > 0 && self.layout.space_before[i]) + width > limit {
+                let indent = self.line_indent(i, 1, None, true, None).max(0) as usize;
+                // An invocation keeps its first argument after the opening parenthesis
+                // and breaks the query at its clauses.
+                let in_argument = i > 0 && self.tokens[i - 1].text(self.src) == "(";
+                move_whole = !keep_break
+                    && (!in_argument || self.tokens[i].gap.newlines > 0)
+                    && indent + width <= limit;
+                chop = !move_whole && style == WrapStyle::ChopIfLong;
+            }
+        }
+        (
+            chop,
+            move_whole || ((chop || keep_break) && self.options.wrap.before_linq_expression),
+        )
+    }
+
+    /// Keep a fluent call and its arguments together when splitting a query binding.
+    /// Calls inside an argument list belong to that argument, not to the outer chain.
+    fn wrap_let_value(&mut self, i: usize, owner: usize, end_byte: usize) {
+        if !self.options.wrap.chained_method_calls || self.options.wrap.after_dot_in_method_calls {
+            return;
+        }
+        let Some(limit) = self.wrap_limit() else {
+            return;
+        };
+        let Some(query) = self.queries.get(&owner) else {
+            return;
+        };
+        let end = self.tokens.partition_point(|t| t.start < end_byte);
+        let width = self.span_width(i, end);
+        let column = self.line_len + usize::from(self.should_space(i));
+        if column + width <= limit
+            || self.tokens[i..end].iter().any(Token::is_trivia)
+            || self.tokens[i + 1..end].iter().any(|t| t.gap.newlines > 0)
+        {
+            return;
+        }
+        let mut calls = Vec::new();
+        let mut j = i;
+        while j < end {
+            let text = self.tokens[j].text(self.src);
+            if matches!(text, "(" | "[" | "{") {
+                let close = self.layout.match_close[j];
+                if close <= j || close >= end {
+                    return;
+                }
+                j = close + 1;
+            } else {
+                if text == "."
+                    && self
+                        .tokens
+                        .get(j + 2)
+                        .is_some_and(|t| t.text(self.src) == "(")
+                {
+                    calls.push(j);
+                }
+                j += 1;
+            }
+        }
+        if calls.is_empty() {
+            return;
+        }
+        let next_clause_on_line = self.tokens.get(end).is_some_and(|t| t.gap.newlines == 0);
+        let step = self.wrap_columns();
+        let value_indent = if !query.chop && !next_clause_on_line {
+            query.clause_indent + step
+        } else {
+            query.operand_indent
+        };
+        let first_call_end = calls.get(1).copied().unwrap_or(end);
+        let first_width = self.span_width(i, first_call_end);
+        let value_moves = column + first_width > limit
+            && (value_indent.max(0) as usize + width <= limit
+                || (next_clause_on_line && value_indent.max(0) as usize + first_width <= limit));
+        let (line_column, chain_indent) = if value_moves {
+            self.let_breaks.insert(i, value_indent);
+            (value_indent.max(0) as usize, value_indent + step)
+        } else {
+            (column, query.operand_indent)
+        };
+        let mut line_width = line_column + self.span_width(i, calls[0]);
+        for (n, &dot) in calls.iter().enumerate() {
+            let next = calls.get(n + 1).copied().unwrap_or(end);
+            let call_width = self.span_width(dot, next);
+            if line_width + call_width > limit {
+                self.let_breaks.insert(dot, chain_indent);
+                line_width = chain_indent.max(0) as usize;
+            }
+            line_width += call_width;
+        }
     }
 
     /// Where the attribute run ending at `close` (a `]`) belongs relative to its member.
@@ -2411,7 +2719,10 @@ impl<'a> Emitter<'a> {
     /// expression start), and recomputing them needs a full alignment engine.
     fn preserved_continuation_column(&self, i: usize) -> Option<i32> {
         let token = &self.tokens[i];
-        if token.gap.newlines == 0 || token.kind == TokenKind::Directive {
+        if self.interpolation.is_some()
+            || token.gap.newlines == 0
+            || token.kind == TokenKind::Directive
+        {
             return None;
         }
         if self.group_break(i) {
@@ -2458,7 +2769,7 @@ impl<'a> Emitter<'a> {
             return None;
         }
         if token.ast.in_query {
-            // LINQ clauses are indented from the statement, not from `from`.
+            // Query indentation uses the columns recorded when emitting its clauses.
             return None;
         }
         if self.options.indent.continuous_indent_multiplier > 1
@@ -2496,7 +2807,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn write_indent_columns(&mut self, columns: i32) {
-        self.write_indent(columns);
+        self.write_indent(columns, 0);
     }
 
     /// Whether token `i` should start a wrapped line because the *next* run of tokens
@@ -2553,13 +2864,12 @@ impl<'a> Emitter<'a> {
         if let Some(wrap) = self.rpar_break(i) {
             return wrap;
         }
-        // ReSharper does not break right after a lambda arrow.
-        if i > 0 && self.tokens[i - 1].text(self.src) == "=>" {
-            return false;
-        }
         let Some(limit) = self.wrap_limit() else {
             return false;
         };
+        if i > 0 && self.tokens[i - 1].text(self.src) == "=>" {
+            return self.wrap_arrow_invocation(i, limit);
+        }
         if !self.layout.wrap_candidate[i] || self.layout.inside_inline[i] {
             return false;
         }
@@ -2610,6 +2920,27 @@ impl<'a> Emitter<'a> {
             j += 1;
         }
         self.line_len + width > limit
+    }
+
+    /// Try the invocation (or its first line through the opening parenthesis) on a
+    /// continuation line before wrapping individual member accesses.
+    fn wrap_arrow_invocation(&self, i: usize, limit: usize) -> bool {
+        let end_byte = self.tokens[i - 1].ast.arrow_invocation_end;
+        if end_byte == 0 {
+            return false;
+        }
+        let end = self.tokens.partition_point(|token| token.start < end_byte);
+        let first_break = (i + 1..end).find(|&j| self.tokens[j].gap.newlines > 0);
+        if first_break.is_some_and(|j| self.tokens[j - 1].text(self.src) != "(") {
+            return false;
+        }
+        let include_semicolon = self
+            .tokens
+            .get(end)
+            .is_some_and(|t| t.text(self.src) == ";");
+        let width = self.span_width_first_line(i, end + usize::from(include_semicolon));
+        let indent = self.line_indent(i, 1, None, true, None).max(0) as usize;
+        self.line_len + usize::from(self.should_space(i)) + width > limit && indent + width <= limit
     }
 
     /// Whether token `i` sits inside an initializer body but does not start one of its
@@ -3059,10 +3390,15 @@ impl<'a> Emitter<'a> {
             if j > from && self.tokens[j].gap.newlines > 0 {
                 break;
             }
-            width += self.tokens[j].text(self.src).chars().count();
             if j > from && self.layout.space_before[j] {
                 width += 1;
             }
+            let text = self.tokens[j].text(self.src);
+            if let Some(end) = text.find(['\r', '\n']) {
+                width += text[..end].chars().count();
+                break;
+            }
+            width += text.chars().count();
         }
         width
     }
@@ -3924,6 +4260,27 @@ impl<'a> Emitter<'a> {
         if token.text(self.src) == "}" {
             return !self.layout.inline_close(j);
         }
+        if !self.options.keep.user_linebreaks
+            && token.ast.decl_end_multiline
+            && token.text(self.src) == ";"
+            && matches!(
+                token.ast.decl_end,
+                DeclKind::Invocable | DeclKind::LocalMethod | DeclKind::Property
+            )
+            && let Some(start) = self.tokens[..j]
+                .iter()
+                .rposition(|t| t.ast.decl_start == token.ast.decl_end)
+            && self.tokens[start..j]
+                .iter()
+                .any(|t| matches!(t.ast.query_token, QueryToken::From { .. }))
+        {
+            return self.tokens[start + 1..=j]
+                .iter()
+                .enumerate()
+                .any(|(offset, t)| {
+                    t.gap.newlines > 0 && !self.reflow_query_gap(start + 1 + offset)
+                });
+        }
         token.ast.decl_end_multiline
     }
 
@@ -4034,6 +4391,23 @@ impl<'a> Emitter<'a> {
         }
         if prev.kind == TokenKind::LineComment {
             return gap.max(1).min(cap);
+        }
+        if token.ast.in_query && self.let_breaks.contains_key(&i) {
+            return gap.max(1).min(cap);
+        }
+        let chopped = match token.ast.query_token {
+            QueryToken::Clause(start) => self.queries.get(&start).is_some_and(|q| q.chop),
+            QueryToken::Into(start) => {
+                self.options.place.linq_into_on_new_line
+                    && self.queries.get(&start).is_some_and(|q| q.chop)
+            }
+            _ => false,
+        };
+        if chopped {
+            return gap.max(1).min(cap);
+        }
+        if self.reflow_query_gap(i) {
+            return 0;
         }
         if token.kind == TokenKind::LineComment && gap > 0 {
             return gap.min(cap);
@@ -4489,11 +4863,32 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// With user line breaks disabled, rejoin query clauses and their operands.
+    /// A nested expression still owns its internal breaks.
+    fn reflow_query_gap(&self, i: usize) -> bool {
+        if self.options.keep.user_linebreaks || i == 0 || self.tokens[i - 1].is_trivia() {
+            return false;
+        }
+        match self.tokens[i].ast.query_token {
+            QueryToken::None => false,
+            QueryToken::From { .. } => self.tokens[i - 1].text(self.src) == "(",
+            _ => !self.tokens[i].is_trivia(),
+        }
+    }
+
     /// Whether the member (or local function) starting at `i` will span multiple lines.
     fn member_multiline(&self, i: usize) -> bool {
         let n = self.tokens.len();
         let mut j = i;
         while j < n {
+            if j > i
+                && self.tokens[j].ast.has(flags::EXPRESSION_BODIED)
+                && ((self.tokens[j].gap.newlines > 0 && !self.reflow_query_gap(j))
+                    || (self.tokens[j].kind == TokenKind::String
+                        && self.tokens[j].text(self.src).contains(['\r', '\n'])))
+            {
+                return true;
+            }
             match self.tokens[j].text(self.src) {
                 "{" => {
                     let close = self.layout.brace_match[j];
@@ -4586,7 +4981,8 @@ fn within_paren_space(options: &FormatOptions, kind: ParenKind, default: bool) -
         | ParenKind::ParameterList
         | ParenKind::BracketedParameterList
         | ParenKind::PrimaryConstructorParameterList => return default,
-        ParenKind::Parenthesized | ParenKind::Tuple | ParenKind::Cast => "within_parentheses",
+        ParenKind::Parenthesized | ParenKind::Tuple => "within_parentheses",
+        ParenKind::Cast => "between_typecast_parentheses",
         _ => return default,
     };
     rsharp_space(options, key, default)
@@ -4744,6 +5140,9 @@ fn space_between(
             return rsharp_space(options, "before_trailing_comment", true);
         }
         if prev.kind == TokenKind::BlockComment && cur.gap.newlines == 0 {
+            if cur.ast.operator == OperatorKind::Binary {
+                return binary_gap(options, ct, cur);
+            }
             let before = if i >= 2 { tokens[i - 2].text(src) } else { "" };
             // A comment at statement position is separated from the statement; elsewhere
             // the author's spacing is kept (`for ( /**/; …)`).
@@ -4788,6 +5187,32 @@ fn space_between(
         return cur.gap.spaces > 0 || cur.gap.tabs > 0;
     }
 
+    if ct == "("
+        && cur.ast.paren == ParenKind::TypedPositionalPattern
+        && !matches!(pt, "var" | "nameof")
+    {
+        return !cur.gap.is_empty();
+    }
+    if prev.ast.operator == OperatorKind::RelationalPattern {
+        return rsharp_space(
+            options,
+            "around_relational_op",
+            options.space.around_binary_operators != crate::config::AroundBinary::None,
+        );
+    }
+    if cur.ast.operator == OperatorKind::RelationalPattern
+        && matches!(pt, "is" | "and" | "or" | "not" | "case")
+    {
+        return true;
+    }
+    if pt == "=>" || ct == "=>" {
+        // A generic type arm needs a gap to keep the closer and arrow separate.
+        if ct == "=>" && (pt.ends_with('>') || pt == "!") {
+            return true;
+        }
+        return rsharp_space(options, "around_lambda_arrow", true);
+    }
+
     // A range preserves spacing against its operands. For an omitted operand, the
     // surrounding delimiter, comma or operator supplies the spacing instead.
     if (ct == ".." && cur.ast.range_has_left) || (pt == ".." && prev.ast.range_has_right) {
@@ -4820,10 +5245,6 @@ fn space_between(
         if cur.ast.brace == BraceKind::AccessorList {
             return rsharp_space(options, "before_singleline_accessorholder", true);
         }
-        if pt == "=>" {
-            // `x => { … }`: the brace inherits the lambda arrow's spacing.
-            return binary_operator_space(options, pt).unwrap_or(true);
-        }
         return true;
     }
     if pt == "{" {
@@ -4851,6 +5272,24 @@ fn space_between(
         }
     }
 
+    // Preserve authored gaps at function-pointer delimiters, inside tuple types,
+    // and before an explicit array dimension. Their contents still format normally.
+    if (cur.ast.operator == OperatorKind::FunctionPointer
+        && matches!(ct, "*" | "<" | ">" | ">>" | ">>>" | "[" | "]"))
+        || (prev.ast.operator == OperatorKind::FunctionPointer && matches!(pt, "*" | "<" | "["))
+        || (pt == "(" && prev.ast.paren == ParenKind::TupleType)
+        || (ct == ")" && cur.ast.paren == ParenKind::TupleType)
+        || cur.ast.sized_array_rank
+    {
+        return !cur.gap.is_empty();
+    }
+    if ct == "*" && cur.ast.operator == OperatorKind::Pointer {
+        return rsharp_space(options, "before_pointer_asterik_declaration", false);
+    }
+    if pt == "?" && ct == "[" && cur.ast.bracket == BracketKind::ArrayRank {
+        return prev.ast.operator != OperatorKind::Nullable
+            || rsharp_space(options, "before_array_rank_brackets", false);
+    }
     if layout.generic_open[i] {
         let key = if tokens[i].ast.angle == AngleKind::TypeParameterOpen {
             "before_type_parameter_angle"
@@ -4860,6 +5299,19 @@ fn space_between(
         return rsharp_space(options, key, false);
     }
     if layout.generic_close[i] {
+        // Heuristic generic recovery cannot establish that joining these tokens is safe.
+        let type_close = |t: &Token| {
+            matches!(
+                t.ast.angle,
+                AngleKind::GenericClose | AngleKind::TypeParameterClose
+            ) || t.ast.operator == OperatorKind::FunctionPointer
+        };
+        if layout.generic_close[i - 1] && !(type_close(prev) && type_close(cur)) {
+            return true;
+        }
+        if pt == "<" && layout.generic_open[i - 1] {
+            return false;
+        }
         let key = if tokens[i].ast.angle == AngleKind::TypeParameterClose {
             "within_type_parameter_angles"
         } else {
@@ -4876,6 +5328,9 @@ fn space_between(
         return rsharp_space(options, key, false);
     }
     if layout.generic_close[i - 1] {
+        if ct == "[" && cur.ast.bracket == BracketKind::ArrayRank {
+            return rsharp_space(options, "before_array_rank_brackets", false);
+        }
         if ct == ";" {
             return rsharp_space(options, "before_semicolon", false);
         }
@@ -4901,7 +5356,19 @@ fn space_between(
         return rsharp_space(options, "around_alias_eq", true);
     }
 
+    if (ct == "," && cur.ast.comma == CommaKind::InterpolationAlignment)
+        || (pt == "," && prev.ast.comma == CommaKind::InterpolationAlignment)
+    {
+        return false;
+    }
     if ct == "," {
+        if pt == "[" && prev.ast.bracket == BracketKind::ArrayRank {
+            return within_bracket_space(
+                options,
+                prev.ast.bracket,
+                options.space.between_square_brackets,
+            );
+        }
         return options.space.before_comma;
     }
     if pt == "," {
@@ -5010,6 +5477,13 @@ fn space_between(
     if pt == "[" {
         if ct == "]" {
             let key = match prev.ast.bracket {
+                BracketKind::CollectionExpression | BracketKind::ListPattern => {
+                    return rsharp_space(
+                        options,
+                        "within_list_pattern_brackets",
+                        options.space.between_empty_square_brackets,
+                    );
+                }
                 BracketKind::ArrayRank => "within_array_rank_empty_brackets",
                 BracketKind::ElementAccess => "within_array_access_brackets",
                 _ => return options.space.between_empty_square_brackets,
@@ -5075,6 +5549,9 @@ fn space_between(
     }
 
     if ct == "(" {
+        if is_binary_op(src, tokens, i - 1) {
+            return binary_gap(options, pt, cur);
+        }
         return paren_space(src, tokens, layout, options, i);
     }
 
@@ -5107,9 +5584,6 @@ fn space_between(
         };
     }
 
-    if cur.ast.operator == OperatorKind::Pointer {
-        return rsharp_space(options, "before_pointer_asterik_declaration", false);
-    }
     if prev.ast.operator == OperatorKind::Pointer {
         return is_word(cur);
     }
@@ -5137,20 +5611,23 @@ fn space_between(
 
     if is_binary_op(src, tokens, i) || is_binary_op(src, tokens, i - 1) {
         let operator = if is_binary_op(src, tokens, i) { ct } else { pt };
-        if let Some(space) = binary_operator_space(options, operator) {
-            return space;
-        }
-        return match options.space.around_binary_operators {
-            crate::config::AroundBinary::BeforeAndAfter => true,
-            crate::config::AroundBinary::None => false,
-            crate::config::AroundBinary::Ignore => cur.gap.spaces > 0,
-        };
+        return binary_gap(options, operator, cur);
     }
 
     if is_word(prev) || is_word(cur) {
         return true;
     }
     false
+}
+
+fn binary_gap(options: &FormatOptions, operator: &str, following: &Token) -> bool {
+    binary_operator_space(options, operator).unwrap_or_else(|| {
+        match options.space.around_binary_operators {
+            crate::config::AroundBinary::BeforeAndAfter => true,
+            crate::config::AroundBinary::None => false,
+            crate::config::AroundBinary::Ignore => !following.gap.is_empty(),
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5319,7 +5796,8 @@ fn paren_space(
         ParenKind::TypeOf | ParenKind::SizeOf | ParenKind::Default => {
             before_paren_space(options, cur.ast.paren, false)
         }
-        ParenKind::Cast | ParenKind::Parenthesized | ParenKind::Tuple => {
+        ParenKind::TypedPositionalPattern => !cur.gap.is_empty(),
+        ParenKind::Cast | ParenKind::Parenthesized | ParenKind::Tuple | ParenKind::TuplePattern => {
             if prev.kind == TokenKind::Keyword {
                 return keyword_paren_space(src, tokens, layout, options, i);
             }
@@ -5328,7 +5806,7 @@ fn paren_space(
             // difference would make a second formatting pass change the output.
             binary_before || matches!(pt, "?" | ":" | "??" | "=>")
         }
-        ParenKind::None | ParenKind::Other => {
+        ParenKind::None | ParenKind::Other | ParenKind::TupleType => {
             if prev.kind == TokenKind::Keyword {
                 return keyword_paren_space(src, tokens, layout, options, i);
             }
@@ -5354,7 +5832,11 @@ fn paren_is_cast_like(src: &str, tokens: &[Token], layout: &Layout, index: usize
     }
     if !matches!(
         tokens[open].ast.paren,
-        ParenKind::None | ParenKind::Other | ParenKind::ParameterList | ParenKind::ArgumentList
+        ParenKind::None
+            | ParenKind::Other
+            | ParenKind::TupleType
+            | ParenKind::ParameterList
+            | ParenKind::ArgumentList
     ) {
         return false;
     }
@@ -5628,19 +6110,16 @@ fn is_postfix_unary(source: &str, tokens: &[Token], i: usize) -> bool {
     false
 }
 
-fn finish_output(mut out: String, source: &str, has_bom: bool, options: &FormatOptions) -> String {
-    // Line breaks inserted by the emitter use a sentinel so that newlines inside token
-    // text (raw strings, block comments) are never rewritten.
-    let eol = match options.end_of_line {
+fn output_eol(source: &str, options: &FormatOptions) -> &'static str {
+    match options.end_of_line {
         EndOfLine::Auto => detect_eol(source).unwrap_or("\n"),
         EndOfLine::Lf => "\n",
         EndOfLine::Crlf => "\r\n",
         EndOfLine::Cr => "\r",
-    };
-    if out.contains(SEPARATOR) {
-        out = out.replace(SEPARATOR, eol);
     }
+}
 
+fn finish_output(mut out: String, eol: &str, has_bom: bool, options: &FormatOptions) -> String {
     if options.insert_final_newline {
         if !out.is_empty() && !out.ends_with(eol) {
             out.push_str(eol);
@@ -5827,6 +6306,16 @@ mod tests {
             let report = crate::verify::verify_source(source, &FormatOptions::default());
             assert!(report.lossless, "token mismatch for {source:?}");
         }
+    }
+
+    #[test]
+    fn preserves_malformed_directives_when_layout_adds_parse_errors() {
+        // Reduced from a generated Razor file with a misplaced #endif.
+        let source = "class C\n{\n    void M()\n    {\n#if false\n}\n@{ #endif }\n    }\n}\n";
+        let options = FormatOptions::default();
+        let report = crate::verify::verify_source(source, &options);
+        assert!(report.input_parse_errors > 0);
+        assert!(report.ok, "{}", report.summary());
     }
 
     #[test]
