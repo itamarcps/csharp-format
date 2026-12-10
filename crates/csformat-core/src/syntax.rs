@@ -133,6 +133,12 @@ pub struct AstInfo {
     pub comma: CommaKind,
     pub semicolon: SemicolonKind,
     pub operator: OperatorKind,
+    /// The range expression has an operand before its `..`.
+    pub range_has_left: bool,
+    /// The range expression has an operand after its `..`.
+    pub range_has_right: bool,
+    /// This cast names a type that cannot be read as a parenthesized value.
+    pub unambiguous_cast_type: bool,
     /// Byte range of the enclosing chain of identical binary operators.
     pub binary_chain: Option<(usize, usize)>,
     /// The token is the first token of a member/local-function declaration.
@@ -422,6 +428,8 @@ pub enum OperatorKind {
     Pointer,
     MemberAccess,
     Range,
+    Spread,
+    SlicePattern,
     Nullable,
     Ternary,
 }
@@ -575,8 +583,43 @@ impl Syntax {
             if depth == 1 {
                 parent_kind = kind;
                 parent_start = node.start_byte();
+                info.operator = operator_kind(token, kind);
+                if kind == "range_expression" && token.text(source) == ".." {
+                    info.range_has_left = node.start_byte() < token.start;
+                    info.range_has_right = node.end_byte() > token.end;
+                }
+                if kind == "cast_expression" && token.text(source) == ")" {
+                    info.unambiguous_cast_type =
+                        node.child_by_field_name("type")
+                            .is_some_and(|ty| match ty.kind() {
+                                "array_type"
+                                | "nullable_type"
+                                | "pointer_type"
+                                | "function_pointer_type" => true,
+                                "predefined_type" => {
+                                    !matches!(source.get(ty.byte_range()), Some("nint" | "nuint"))
+                                }
+                                _ => false,
+                            });
+                }
             } else if depth == 2 {
                 grandparent_kind = kind;
+            } else if depth == 3
+                && info.operator == OperatorKind::Range
+                && !info.range_has_left
+                && !info.range_has_right
+                && node.start_byte() == token.start
+                && matches!(
+                    (kind, grandparent_kind),
+                    (
+                        "expression_element",
+                        "element_access_expression" | "invocation_expression"
+                    ) | ("constant_pattern", "binary_expression")
+                )
+            {
+                // A nested list, parenthesized or relational subpattern can parse as
+                // indexing, invoking or comparing a bare range at the start of the element.
+                info.operator = OperatorKind::SlicePattern;
             }
             if depth > 0 && binary_chain_active {
                 if kind == "binary_expression"
@@ -734,7 +777,6 @@ impl Syntax {
         info.comma = comma_kind(parent_kind);
         info.semicolon = semicolon_kind(parent_kind);
         info.angle = angle_kind(parent_kind, token.start == parent_start);
-        info.operator = operator_kind(token, parent_kind);
         info.decl =
             nearest_decl_node.map_or(DeclKind::None, |node| decl_kind_of(nearest_decl, node));
         info.decl_start = decl_start;
@@ -1031,6 +1073,9 @@ fn operator_kind(token: &Token, parent: &str) -> OperatorKind {
         }
         "prefix_unary_expression" => OperatorKind::UnaryPrefix,
         "postfix_unary_expression" => OperatorKind::UnaryPostfix,
+        "range_expression" => OperatorKind::Range,
+        "spread_element" => OperatorKind::Spread,
+        "slice_pattern" => OperatorKind::SlicePattern,
         "member_access_expression" | "conditional_access_expression" => OperatorKind::MemberAccess,
         "nullable_type" => OperatorKind::Nullable,
         "conditional_expression" => OperatorKind::Ternary,

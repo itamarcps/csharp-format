@@ -226,6 +226,37 @@ fn slice_pattern_spacing() {
 }
 
 #[test]
+fn spread_and_slice_preferences_only_apply_to_their_own_operands() {
+    let source = "class C\n{\n    int[] F(int[] a) => [.. a[1 .. 2]];\n    bool P(int[] a) => a is [.. var tail];\n}";
+    assert_eq!(
+        format(source, &[("within_spread_pattern", false)]),
+        source.replace(".. a[", "..a[")
+    );
+    assert_eq!(
+        format(source, &[("within_slice_pattern", false)]),
+        source.replace(".. var", "..var")
+    );
+}
+
+#[test]
+fn nested_unary_operators_respect_the_outer_operator_setting() {
+    let source = "class C\n{\n    bool F(bool b) => !!(b);\n    int P(int x) => + ++x;\n}";
+    assert_eq!(
+        format(source, &[("after_unary_operator", true)]),
+        source.replace("!!(b)", "! ! (b)")
+    );
+}
+
+#[test]
+fn slice_spacing_applies_to_parenthesized_and_relational_subpatterns() {
+    let source = "class C\n{\n    bool P(int[] a) => a is [.. (1 or 2)];\n    bool Q(int[] a) => a is [.. < 1];\n}";
+    assert_eq!(
+        format(source, &[("within_slice_pattern", false)]),
+        source.replace(".. ", "..")
+    );
+}
+
+#[test]
 fn nameof_and_new_parentheses() {
     let source = "class C\n{\n    void M()\n    {\n        var a = nameof(M);\n        List<int> x = new List<int>();\n    }\n}";
     let expected = "class C\n{\n    void M()\n    {\n        var a = nameof ( M );\n        List < int > x = new List < int >();\n    }\n}";

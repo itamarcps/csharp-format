@@ -4629,7 +4629,7 @@ fn unary_after_space(options: &FormatOptions, operator: &str) -> bool {
         "+" => "after_unary_plus_op",
         "&" => "after_ampersand_op",
         "*" => "after_asterik_op",
-        "++" | "--" => return rsharp_space(options, "near_postfix_and_prefix_op", fallback),
+        "++" | "--" => return rsharp_space(options, "near_postfix_and_prefix_op", false),
         _ => return fallback,
     };
     rsharp_space(options, key, fallback)
@@ -4764,6 +4764,7 @@ fn space_between(
                 && idx > 0
                 && tokens[idx - 1].text(src) == ")"
                 && tokens[idx - 1].ast.paren == ParenKind::Cast
+                && !tokens[idx - 1].ast.unambiguous_cast_type
         })
     };
     if ambiguous_after_cast(i) || ambiguous_after_cast(i - 1) {
@@ -4787,21 +4788,32 @@ fn space_between(
         return cur.gap.spaces > 0 || cur.gap.tabs > 0;
     }
 
-    // `..` keeps the author's spacing except inside a list pattern, which has its own
-    // preference (`within_slice_pattern`).
-    if pt == ".." {
-        // A slice with no right operand (`[1, ..]`) never takes a space before the closer.
-        if matches!(ct, "]" | ")" | "}") {
-            return false;
-        }
-        let open = layout.enclosing_open[i - 1];
-        if open != usize::MAX && tokens[open].ast.bracket == BracketKind::ListPattern {
-            return rsharp_space(options, "within_slice_pattern", true);
-        }
+    // A range preserves spacing against its operands. For an omitted operand, the
+    // surrounding delimiter, comma or operator supplies the spacing instead.
+    if (ct == ".." && cur.ast.range_has_left) || (pt == ".." && prev.ast.range_has_right) {
         return cur.gap.spaces > 0 || cur.gap.tabs > 0;
     }
-    if ct == ".." {
-        return cur.gap.spaces > 0 || cur.gap.tabs > 0;
+    if pt == ".." && !matches!(ct, "," | "]") {
+        if prev.ast.operator == OperatorKind::Spread {
+            return rsharp_space(options, "within_spread_pattern", true);
+        }
+        if prev.ast.operator == OperatorKind::SlicePattern {
+            return matches!(ct, "[" | "{") || rsharp_space(options, "within_slice_pattern", true);
+        }
+    }
+
+    if ct == "!" && cur.ast.operator == OperatorKind::UnaryPostfix {
+        return !cur.gap.is_empty();
+    }
+    if prev.ast.operator == OperatorKind::UnaryPrefix {
+        // Joining these pairs changes tokenization: `- -x` becomes `--x`.
+        if matches!((pt, ct), ("-", "-" | "--") | ("+", "+" | "++") | ("&", "&")) {
+            return true;
+        }
+        if matches!(pt, "~" | "^") {
+            return !cur.gap.is_empty();
+        }
+        return unary_after_space(options, pt);
     }
 
     if ct == "{" {
@@ -5102,10 +5114,6 @@ fn space_between(
         return is_word(cur);
     }
 
-    if cur.ast.operator == OperatorKind::Range || prev.ast.operator == OperatorKind::Range {
-        return false;
-    }
-
     if is_prefix_unary(src, tokens, i) {
         if is_binary_op(src, tokens, i - 1) {
             return true;
@@ -5120,7 +5128,7 @@ fn space_between(
     }
     if is_postfix_unary(src, tokens, i - 1) {
         // `i++ == x`: the postfix operator still needs a space before a binary operator.
-        return is_binary_op(src, tokens, i);
+        return is_binary_op(src, tokens, i) || is_word(cur);
     }
 
     if pt == "operator" {
