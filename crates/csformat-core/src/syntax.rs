@@ -128,6 +128,8 @@ pub struct AstInfo {
     pub paren: ParenKind,
     /// The `(` of a lambda expression's or anonymous method's parameter list.
     pub lambda_parameter_list: bool,
+    /// Parentheses of an unqualified `nameof(...)` expression.
+    pub nameof_operand: bool,
     pub bracket: BracketKind,
     /// Opening bracket of an array rank with explicit dimension expressions.
     pub sized_array_rank: bool,
@@ -744,17 +746,24 @@ impl Syntax {
             } else if depth == 2 {
                 grandparent_kind = kind;
                 if matches!(leaf_kind, "(" | ")") {
-                    typed_positional = match (parent_kind, kind) {
-                        ("positional_pattern_clause", "recursive_pattern") => {
-                            node.child_by_field_name("type").is_some()
+                    let head = match (parent_kind, kind) {
+                        ("positional_pattern_clause", "recursive_pattern")
+                        | ("parenthesized_variable_designation", "declaration_pattern") => {
+                            node.child_by_field_name("type")
                         }
                         ("argument_list", "invocation_expression") => {
-                            node.child_by_field_name("function").is_some_and(|f| {
-                                matches!(f.kind(), "is_pattern_expression" | "is_expression")
-                            })
+                            node.child_by_field_name("function")
                         }
-                        _ => false,
+                        _ => None,
                     };
+                    if let Some(head) = head {
+                        // In a switch arm the grammar can read nameof(C) as a
+                        // declaration pattern with a parenthesized designation.
+                        info.nameof_operand = head.kind() == "identifier"
+                            && source.get(head.byte_range()) == Some("nameof");
+                        typed_positional = parent_kind == "positional_pattern_clause"
+                            || matches!(head.kind(), "is_pattern_expression" | "is_expression");
+                    }
                 }
             } else if depth == 3
                 && info.operator == OperatorKind::Range
