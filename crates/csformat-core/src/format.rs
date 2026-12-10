@@ -5328,16 +5328,16 @@ fn space_between(
         return rsharp_space(options, key, false);
     }
     if layout.generic_close[i - 1] {
+        if ct == "(" {
+            return paren_space(src, tokens, layout, options, i);
+        }
         if ct == "[" && cur.ast.bracket == BracketKind::ArrayRank {
             return rsharp_space(options, "before_array_rank_brackets", false);
         }
         if ct == ";" {
             return rsharp_space(options, "before_semicolon", false);
         }
-        return !matches!(
-            ct,
-            "(" | ")" | "]" | "[" | "," | "." | "?." | "?" | "!" | "->"
-        );
+        return !matches!(ct, ")" | "]" | "[" | "," | "." | "?." | "?" | "!" | "->");
     }
 
     if matches!(pt, "." | "->" | "::" | "?." | "?[")
@@ -5430,7 +5430,7 @@ fn space_between(
         if prev.ast.paren == ParenKind::Cast {
             return rsharp_space(options, "between_typecast_parentheses", false);
         }
-        if i >= 2 && tokens[i - 2].text(src) == "nameof" {
+        if prev.ast.nameof_operand {
             return rsharp_space(options, "within_nameof_parentheses", false);
         }
         if i >= 2 && tokens[i - 2].text(src) == "new" {
@@ -5459,7 +5459,7 @@ fn space_between(
         let open = layout.enclosing_open[i];
         if open != usize::MAX && open > 0 {
             let before_open = tokens[open - 1].text(src);
-            if before_open == "nameof" {
+            if tokens[open].ast.nameof_operand {
                 return rsharp_space(options, "within_nameof_parentheses", false);
             }
             if before_open == "new" {
@@ -5647,7 +5647,7 @@ fn paren_space(
         // Anonymous method: `delegate(int x)`, never `delegate (int x)`.
         return false;
     }
-    if pt == "nameof" {
+    if cur.ast.nameof_operand {
         return rsharp_space(options, "before_nameof_parentheses", false);
     }
     if pt == "new" {
@@ -5679,61 +5679,37 @@ fn paren_space(
     {
         return true;
     }
-    if i >= 2 && tokens[i - 2].text(src) == "new" {
-        // `new string('a', 3)` — the type name belongs to the creation expression.
-        return false;
+    // Recovery can parse a tuple after a reserved keyword as an argument list.
+    if matches!(
+        pt,
+        "return" | "throw" | "is" | "case" | "out" | "in" | "ref"
+    ) {
+        return keyword_paren_space(src, tokens, layout, options, i);
     }
-    if pt == "var" {
-        // `var (a, b) = …` deconstruction declaration.
-        return true;
-    }
-    if pt == "extension" {
-        // C# 14 extension block: `extension(T receiver)`.
-        return false;
-    }
-
-    // Text-based rules for constructs whose AST classification flips between passes
-    // (typically inside already-broken code). They keep formatting idempotent.
-    if prev.kind == TokenKind::Keyword {
+    // In recovered syntax these parentheses may have no role. Use the keyword
+    // defaults there. A parsed call or declaration can use a contextual keyword as its name.
+    if matches!(cur.ast.paren, ParenKind::None | ParenKind::Other)
+        && prev.kind == TokenKind::Keyword
+    {
         if matches!(
             pt,
             "if" | "while" | "for" | "foreach" | "switch" | "catch" | "using" | "lock" | "fixed"
         ) {
             return options.space.after_keywords_in_control_flow;
         }
-        if matches!(pt, "checked" | "unchecked") {
-            // `checked(expr)` is an expression; the keyword is glued to its operand.
-            return false;
-        }
-        // `return (a, b)`, `throw (new T())`, `is (1, 2)`, `ref (int, int) x`: the keyword
-        // and its operand/type follow the two `between_keyword_and_*` preferences.
         if matches!(
             pt,
-            "return" | "throw" | "is" | "case" | "await" | "out" | "in" | "ref" | "yield"
-        ) {
-            return keyword_paren_space(src, tokens, layout, options, i);
-        }
-        if matches!(
-            pt,
-            "typeof" | "sizeof" | "default" | "this" | "base" | "new"
+            "typeof" | "sizeof" | "default" | "checked" | "unchecked" | "extension"
         ) {
             return false;
         }
-        if matches!(
+    }
+    if pt == "var"
+        && matches!(
             cur.ast.paren,
-            ParenKind::ParameterList
-                | ParenKind::BracketedParameterList
-                | ParenKind::PrimaryConstructorParameterList
-        ) {
-            return options.space.method_declaration_name_and_open_paren;
-        }
-        if matches!(
-            cur.ast.paren,
-            ParenKind::ArgumentList | ParenKind::AttributeArguments
-        ) {
-            // Contextual keywords used as identifiers (`value()`, `field()`).
-            return options.space.method_call_name_and_open_paren;
-        }
+            ParenKind::TuplePattern | ParenKind::TypedPositionalPattern
+        )
+    {
         return true;
     }
     if matches!(cur.ast.paren, ParenKind::None | ParenKind::Other)
@@ -5744,9 +5720,6 @@ fn paren_space(
 
     match cur.ast.paren {
         ParenKind::ArgumentList | ParenKind::AttributeArguments => {
-            if pt == "new" {
-                return false;
-            }
             let empty = tokens.get(i + 1).is_some_and(|t| t.text(src) == ")");
             if empty {
                 return rsharp_space(
@@ -5787,13 +5760,12 @@ fn paren_space(
         | ParenKind::Catch
         | ParenKind::Using
         | ParenKind::Lock
-        | ParenKind::Fixed
-        | ParenKind::Checked => before_paren_space(
+        | ParenKind::Fixed => before_paren_space(
             options,
             cur.ast.paren,
             options.space.after_keywords_in_control_flow,
         ),
-        ParenKind::TypeOf | ParenKind::SizeOf | ParenKind::Default => {
+        ParenKind::Checked | ParenKind::TypeOf | ParenKind::SizeOf | ParenKind::Default => {
             before_paren_space(options, cur.ast.paren, false)
         }
         ParenKind::TypedPositionalPattern => !cur.gap.is_empty(),

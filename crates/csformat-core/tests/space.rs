@@ -309,6 +309,33 @@ fn slice_spacing_applies_to_parenthesized_and_relational_subpatterns() {
 }
 
 #[test]
+fn parenthesis_spacing_uses_the_role_of_the_callee_or_keyword() {
+    let source = include_str!("../../../fixtures/call_parentheses.cs");
+    let expected = include_str!("../../../fixtures/expected/call_parentheses.configured.cs");
+    let options = options(&[
+        ("before_method_parentheses", true),
+        ("before_empty_method_parentheses", true),
+        ("before_method_call_parentheses", true),
+        ("before_empty_method_call_parentheses", true),
+        ("before_new_parentheses", true),
+        ("before_if_parentheses", false),
+        ("before_while_parentheses", false),
+        ("before_typeof_parentheses", true),
+        ("within_typeof_parentheses", true),
+        ("before_sizeof_parentheses", true),
+        ("within_sizeof_parentheses", true),
+        ("before_default_parentheses", true),
+        ("within_default_parentheses", true),
+        ("before_checked_parentheses", true),
+        ("within_checked_parentheses", true),
+        ("before_nameof_parentheses", true),
+        ("within_nameof_parentheses", true),
+    ]);
+    assert_eq!(format_source(source, &options).output, expected);
+    assert_eq!(format_source(expected, &options).output, expected);
+}
+
+#[test]
 fn nameof_and_new_parentheses() {
     let source = "class C\n{\n    void M()\n    {\n        var a = nameof(M);\n        List<int> x = new List<int>();\n    }\n}";
     let expected = "class C\n{\n    void M()\n    {\n        var a = nameof ( M );\n        List < int > x = new List < int >();\n    }\n}";
